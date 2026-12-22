@@ -609,3 +609,18 @@ test.describe("PWA", () => {
     void request;
   });
 });
+
+test.describe("page scrolling", () => {
+  test("the mouse wheel and arrow keys scroll the page", async ({ page, isMobile }) => {
+    test.skip(isMobile, "Wheel and arrow keys are desktop input");
+    await page.goto("/");
+    await expect(page.getByRole("heading", { name: "Sign in to Nuvio" })).toBeVisible();
+    await page.evaluate(() => document.querySelector("#app").append(Object.assign(document.createElement("div"), { style: "height: 3000px" })));
+    await page.mouse.move(100, 400);
+    await page.mouse.wheel(0, 500);
+    await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(0);
+    await page.evaluate(() => scrollTo(0, 0));
+    await page.keyboard.press("ArrowDown");
+    await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(0);
+  });
+});
