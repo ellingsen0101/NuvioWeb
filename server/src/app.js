@@ -8,6 +8,7 @@ import { AccessError, createAccessStore } from "./access.js";
 import { createTorrentEngine } from "./torrentEngine.js";
 import { isToolAvailable, rewritePlaylist, supportsInputPacing } from "./media.js";
 import { UpstreamError, safeGetText } from "./netGuard.js";
+import { MAX_SUBTITLE_BYTES, masterPlaylist, parseUpload, subtitlePlaylist, timestampMapped } from "./subtitles.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const ADDON_PATH = /\/(manifest\.json|(catalog|meta|stream|subtitles)\/[^?#]+\.json)$/i;
@@ -29,12 +30,12 @@ function json(response, status, body) {
   response.end(text);
 }
 
-async function readJson(request) {
+async function readJson(request, limit = MAX_BODY_BYTES) {
   const chunks = [];
   let total = 0;
   for await (const chunk of request) {
     total += chunk.length;
-    if (total > MAX_BODY_BYTES) throw new ApiError(413, "BODY_TOO_LARGE", "The request is too large.");
+    if (total > limit) throw new ApiError(413, "BODY_TOO_LARGE", "The request is too large.");
     chunks.push(chunk);
   }
   if (!total) return {};
@@ -103,11 +104,14 @@ export async function createApp(config, { logger = console, createEngine = creat
     }
   }
 
-  function applyCors(request, response) {
+  function applyCors(request, response, pathname) {
     const origin = request.headers.origin;
     response.setHeader("Vary", "Origin");
-    if (origin && config.allowedOrigins.includes(origin)) {
-      response.setHeader("Access-Control-Allow-Origin", origin);
+    // A TV fetches media from its own origin (Chromecast's receiver). Those URLs carry their own
+    // short-lived token, so any origin may read them.
+    const media = pathname.startsWith("/v1/media/");
+    if (media || (origin && config.allowedOrigins.includes(origin))) {
+      response.setHeader("Access-Control-Allow-Origin", media ? "*" : origin);
       response.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, X-Request-Token");
       response.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS");
       response.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges");
@@ -195,6 +199,25 @@ export async function createApp(config, { logger = console, createEngine = creat
       }
       logger.info?.(`Signed in: ${who.name}`);
       json(response, 200, { ...tokens.issueSession(who), name: who.name });
+      return;
+    }
+
+    const textMatch = /^\/v1\/media\/([0-9a-f-]{36})\/(subtitles\.vtt|subtitles-hls\.vtt|subtitles\.m3u8|master\.m3u8)$/.exec(pathname);
+    if (textMatch && (method === "GET" || method === "HEAD")) {
+      rateLimit(request, "media");
+      requireMediaToken(url, textMatch[1]);
+      const session = playback.get(textMatch[1]);
+      const upload = session.subtitles;
+      if (!upload) throw new ApiError(404, "NOT_FOUND", "No subtitles have been added.");
+      const query = `?t=${encodeURIComponent(url.searchParams.get("t"))}`;
+      const playlist = textMatch[2].endsWith(".m3u8");
+      const body =
+        textMatch[2] === "subtitles.vtt" ? upload.vtt
+        : textMatch[2] === "subtitles-hls.vtt" ? timestampMapped(upload.vtt, session.firstPts)
+        : textMatch[2] === "subtitles.m3u8" ? subtitlePlaylist(session.duration, query)
+        : masterPlaylist(upload, session.hlsGeneration, query);
+      response.writeHead(200, { "Content-Type": playlist ? "application/vnd.apple.mpegurl" : "text/vtt; charset=utf-8" });
+      response.end(body);
       return;
     }
 
@@ -297,6 +320,14 @@ export async function createApp(config, { logger = console, createEngine = creat
       json(response, 201, await playback.createUrl(await readJson(request)));
       return;
     }
+    const subtitleMatch = /^\/v1\/playback\/([0-9a-f-]{36})\/subtitles$/.exec(pathname);
+    if (subtitleMatch && method === "PUT") {
+      rateLimit(request, "playback");
+      const upload = parseUpload(await readJson(request, MAX_SUBTITLE_BYTES));
+      if (!upload) throw new ApiError(400, "INVALID_SUBTITLES", "That isn't a WebVTT file.");
+      json(response, 200, playback.setSubtitles(subtitleMatch[1], upload));
+      return;
+    }
     const playbackMatch = /^\/v1\/playback\/([0-9a-f-]{36})(\/hls)?$/.exec(pathname);
     if (playbackMatch) {
       const [, id, hls] = playbackMatch;
@@ -324,7 +355,7 @@ export async function createApp(config, { logger = console, createEngine = creat
     response.setHeader("Referrer-Policy", "no-referrer");
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
-    applyCors(request, response);
+    applyCors(request, response, url.pathname);
 
     if (config.publicBaseUrl == null) {
       const proto = config.trustProxy && request.headers["x-forwarded-proto"] === "https" ? "https" : "http";

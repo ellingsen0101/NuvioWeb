@@ -100,6 +100,22 @@ export async function loadSubtitleCues(url, { signal } = {}) {
   return cues;
 }
 
+// The cues as a file a TV can read, moved onto the converted stream's own timeline.
+export function cuesToVtt(cues, shiftSeconds = 0) {
+  const stamp = (seconds) => {
+    const ms = Math.round(seconds * 1000);
+    const pad = (value, width = 2) => String(value).padStart(width, "0");
+    return `${pad(Math.floor(ms / 3600000))}:${pad(Math.floor(ms / 60000) % 60)}:${pad(Math.floor(ms / 1000) % 60)}.${pad(ms % 1000, 3)}`;
+  };
+  const blocks = cues
+    .filter((cue) => cue.end + shiftSeconds > 0)
+    .map((cue) => {
+      const text = cue.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n{2,}/g, "\n");
+      return `${stamp(Math.max(0, cue.start + shiftSeconds))} --> ${stamp(cue.end + shiftSeconds)}\n${text}\n`;
+    });
+  return ["WEBVTT\n", ...blocks].join("\n");
+}
+
 export function cueAt(cues, seconds) {
   let low = 0;
   let high = cues.length - 1;

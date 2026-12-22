@@ -144,8 +144,9 @@ export function createPlaybackManager({ config, engine, tokens, tools, logger = 
     session.startOffset = startAt;
     await job.waitForFirstSegment();
     if (session.hlsGeneration !== generation) throw new ApiError(409, "SUPERSEDED", "A newer seek replaced this one.");
+    const firstFrame = await firstSegmentTime({ ffprobePath: config.ffprobePath, outputDir });
+    session.firstPts = firstFrame ?? 0;
     if (session.decision.video === "copy") {
-      const firstFrame = await firstSegmentTime({ ffprobePath: config.ffprobePath, outputDir });
       if (firstFrame != null) session.startOffset = Math.max(0, firstFrame - (session.summary.startTime || 0));
       logPhase(session, `first segment ready, requested ${startAt.toFixed(1)}s, starts at ${session.startOffset.toFixed(1)}s`);
     }
@@ -345,6 +346,16 @@ export function createPlaybackManager({ config, engine, tokens, tools, logger = 
       if (session.mode !== "hls") throw new ApiError(409, "NOT_HLS", "This stream doesn't use HLS.");
       session.hls = await startHls(session, { start: body?.start, audioIndex: body?.audioIndex });
       return session.hls;
+    },
+
+    setSubtitles(id, upload) {
+      const session = get(id);
+      session.subtitles = upload;
+      return {
+        url: mediaUrl(session, "subtitles.vtt"),
+        // Only a converted stream has a playlist that subtitles can be listed in.
+        playlistUrl: session.mode === "hls" ? mediaUrl(session, "master.m3u8") : null
+      };
     },
 
     async release(id) {

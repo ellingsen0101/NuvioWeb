@@ -186,6 +186,10 @@ export const Backend = {
     return request(`/v1/playback/${encodeURIComponent(id)}/hls`, { method: "POST", body: options });
   },
 
+  setSubtitles(id, track) {
+    return request(`/v1/playback/${encodeURIComponent(id)}/subtitles`, { method: "PUT", body: track });
+  },
+
   releasePlayback(id) {
     return request(`/v1/playback/${encodeURIComponent(id)}`, { method: "DELETE" });
   },
