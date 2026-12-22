@@ -28,7 +28,12 @@ export function createPlaybackManager({ config, engine, tokens, tools, logger = 
   const sessions = new Map();
   // Retrying a source shouldn't pay for the addon's slow redirect a second time.
   const resolvedLinks = new Map();
-  let activeFfmpeg = 0;
+  // Conversions that hold a slot. Ended ones are dropped when counted, so a missed event can't use one up.
+  const conversions = new Set();
+  function activeConversions() {
+    for (const job of conversions) if (job.exitCode !== undefined) conversions.delete(job);
+    return conversions.size;
+  }
 
   function rememberResolvedLink(sourceUrl, finalUrl) {
     if (resolvedLinks.size >= MAX_RESOLVED_LINKS) resolvedLinks.delete(resolvedLinks.keys().next().value);
@@ -108,8 +113,8 @@ export function createPlaybackManager({ config, engine, tokens, tools, logger = 
       pickDefaultAudio(session.summary.audioTracks, session.preferredAudio);
     session.audioIndex = audio?.index ?? null;
     await stopHls(session);
-    if (activeFfmpeg >= config.maxFfmpegProcesses) await freeConversionSlot(session);
-    if (activeFfmpeg >= config.maxFfmpegProcesses) {
+    if (activeConversions() >= config.maxFfmpegProcesses) await freeConversionSlot(session);
+    if (activeConversions() >= config.maxFfmpegProcesses) {
       throw new ApiError(429, "TOO_MANY_CONVERSIONS", "The backend is already converting as many videos as it allows.");
     }
     session.hlsGeneration += 1;
@@ -129,23 +134,27 @@ export function createPlaybackManager({ config, engine, tokens, tools, logger = 
         canPaceInput: tools.inputPacing
       })
     });
-    activeFfmpeg += 1;
-    let counted = true;
-    const uncount = () => {
-      if (counted) {
-        counted = false;
-        activeFfmpeg -= 1;
-      }
-    };
-    await job.start();
-    job.child?.once("close", uncount);
-    job.child?.once("error", uncount);
+    conversions.add(job);
+    try {
+      await job.start();
+    } catch (error) {
+      conversions.delete(job);
+      throw error;
+    }
+    // The stream may have been closed, or seeked again, while ffmpeg was starting. Nothing else holds
+    // this job yet, so it would run on unnoticed and keep its slot.
+    if (session.closed || session.hlsGeneration !== generation) {
+      await job.stop();
+      conversions.delete(job);
+      throw new ApiError(409, "SUPERSEDED", "A newer seek replaced this one.");
+    }
     session.hlsJob = job;
     session.startOffset = startAt;
     await job.waitForFirstSegment();
     if (session.hlsGeneration !== generation) throw new ApiError(409, "SUPERSEDED", "A newer seek replaced this one.");
+    const firstFrame = await firstSegmentTime({ ffprobePath: config.ffprobePath, outputDir });
+    session.firstPts = firstFrame ?? 0;
     if (session.decision.video === "copy") {
-      const firstFrame = await firstSegmentTime({ ffprobePath: config.ffprobePath, outputDir });
       if (firstFrame != null) session.startOffset = Math.max(0, firstFrame - (session.summary.startTime || 0));
       logPhase(session, `first segment ready, requested ${startAt.toFixed(1)}s, starts at ${session.startOffset.toFixed(1)}s`);
     }
@@ -345,6 +354,16 @@ export function createPlaybackManager({ config, engine, tokens, tools, logger = 
       if (session.mode !== "hls") throw new ApiError(409, "NOT_HLS", "This stream doesn't use HLS.");
       session.hls = await startHls(session, { start: body?.start, audioIndex: body?.audioIndex });
       return session.hls;
+    },
+
+    setSubtitles(id, upload) {
+      const session = get(id);
+      session.subtitles = upload;
+      return {
+        url: mediaUrl(session, "subtitles.vtt"),
+        // Only a converted stream has a playlist that subtitles can be listed in.
+        playlistUrl: session.mode === "hls" ? mediaUrl(session, "master.m3u8") : null
+      };
     },
 
     async release(id) {

@@ -309,6 +309,11 @@ export class HlsJob {
       this.exitCode = -1;
       this.stderr = error.message;
     });
+    // "close" waits for every holder of the output pipe. Where ffmpeg is started through a wrapper (as
+    // with Chocolatey on Windows), a killed wrapper can leave that open, so "exit" frees the slot.
+    this.child.on("exit", (code) => {
+      this.exitCode = code ?? -1;
+    });
     this.child.on("close", (code) => {
       this.exitCode = code ?? -1;
       if (code) this.logger?.warn?.(`ffmpeg exited with code ${code}`);

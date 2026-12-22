@@ -1,3 +1,4 @@
+import { CAST_CAPABILITIES, loadCast, startCast } from "./cast.js";
 import { subtitleRepository } from "../../../js/data/repository/subtitleRepository.js";
 import { getPreferredSubtitleLanguage, matchesLanguage, pickEnglishAudio, sortSubtitlesByLanguage } from "../services/language.js";
 import { rankSubtitles, subtitleFitsVideo } from "../services/subtitleRanking.js";
@@ -9,7 +10,7 @@ import { canResolveDebrid, classifyStream, detectCapabilities, streamInfoHash } 
 import { DirectDebridResolver } from "../../../js/core/debrid/directDebridResolver.js";
 import { clearPendingPlayback, getPendingPlayback, setPendingPlayback } from "../services/playerState.js";
 import { createEngine, describeMediaError, usesNativeHls } from "./engine.js";
-import { cueAt, loadSubtitleCues } from "./subtitles.js";
+import { cueAt, loadSubtitleCues, cuesToVtt } from "./subtitles.js";
 
 const CONTROLS_HIDE_MS = 3500;
 const PROGRESS_SAVE_MS = 15000;
@@ -76,6 +77,16 @@ export function mountPlayer(node, route) {
   let pictureTimer = 0;
   let wakeLock = null;
   let nativeTrack = null;
+  // Set while a Chromecast is playing instead of this browser.
+  let remote = null;
+  let remotePing = 0;
+  // False while the TV is being given a new stream, when its clock can't be trusted.
+  let remoteLoaded = false;
+  let tvSubtitleTimer = 0;
+  // Set while an iPhone, iPad or Mac is sending the picture to a TV over AirPlay.
+  let airPlaying = false;
+  let currentKind = "direct";
+  let currentUrl = "";
 
   const video = h("video", {
     class: "player-video",
@@ -104,6 +115,8 @@ export function mountPlayer(node, route) {
   const scrubber = h("input", { type: "range", class: "player-scrubber", min: 0, max: 1000, value: 0, step: 1, "aria-label": "Seek" });
   const bufferedBar = h("div", { class: "player-buffered" });
   const nextEpisode = nextEpisodeOf();
+  let airPlayButton = null;
+  let castButton = null;
 
   const topBar = h(
     "div",
@@ -124,6 +137,8 @@ export function mountPlayer(node, route) {
       iconButton("speed", "Speed", () => openSpeed()),
       nextEpisode ? iconButton("skip_next", "Next episode", () => playNext()) : null,
       h("span", { class: "player-spacer" }),
+      (airPlayButton = iconButton("airplay", "AirPlay", () => video.webkitShowPlaybackTargetPicker?.())),
+      (castButton = iconButton("cast", "Cast to TV", () => toggleCast())),
       "pictureInPictureEnabled" in document || video.webkitSupportsPresentationMode
         ? iconButton("picture_in_picture_alt", "Picture in picture", () => togglePip())
         : null,
@@ -131,6 +146,7 @@ export function mountPlayer(node, route) {
     )
   );
   const gestures = h("div", { class: "player-gestures" });
+  const tvNote = h("p", { class: "player-tv", role: "status" });
   const skipHint = h("div", { class: "player-skip-hint", hidden: true });
   const root = h(
     "div",
@@ -141,6 +157,7 @@ export function mountPlayer(node, route) {
     skipHint,
     h("div", { class: "player-center" }, playButton),
     buffering,
+    tvNote,
     errorBox,
     h("div", { class: "player-chrome" }, topBar, bottomBar)
   );
@@ -158,11 +175,12 @@ export function mountPlayer(node, route) {
   }
 
   function position() {
-    return timeOffset + (video.currentTime || 0);
+    return timeOffset + (remote ? remote.time() : video.currentTime || 0);
   }
 
   function duration() {
     if (knownDuration > 0) return knownDuration;
+    if (remote) return timeOffset + remote.seekableEnd();
     return Number.isFinite(video.duration) ? timeOffset + video.duration : 0;
   }
 
@@ -201,6 +219,11 @@ export function mountPlayer(node, route) {
   }
 
   function togglePlay() {
+    if (remote) {
+      remote.playOrPause();
+      showControls();
+      return;
+    }
     if (video.paused) video.play().catch(onPlayRejected);
     else video.pause();
     showControls();
@@ -221,15 +244,17 @@ export function mountPlayer(node, route) {
     const target = Math.max(0, total > 0 ? Math.min(seconds, total - 1) : seconds);
     if (isBackendHls && playbackId) {
       const relative = target - timeOffset;
-      const end = video.seekable?.length ? video.seekable.end(video.seekable.length - 1) : 0;
+      const end = remote ? remote.seekableEnd() : video.seekable?.length ? video.seekable.end(video.seekable.length - 1) : 0;
       if (relative < 0 || relative > end) {
         await restartHlsAt(target);
         return;
       }
-      video.currentTime = relative;
+      if (remote) remote.seek(relative);
+      else video.currentTime = relative;
       return;
     }
-    video.currentTime = target;
+    if (remote) remote.seek(target);
+    else video.currentTime = target;
   }
 
   async function restartHlsAt(seconds, nextAudio = audioIndex) {
@@ -242,8 +267,8 @@ export function mountPlayer(node, route) {
       // than waiting for the exact position, and the offset keeps the clock and subtitles right.
       timeOffset = result.startOffset || 0;
       syncNativeTrack();
-      await engine.load({ url: result.url, kind: "hls" });
-      video.play().catch(onPlayRejected);
+      await play(result.url, "hls");
+      if (!remote) video.play().catch(onPlayRejected);
     } catch (error) {
       showError(error?.message || "Seeking failed.");
     }
@@ -285,7 +310,8 @@ export function mountPlayer(node, route) {
   function renderSubtitle(current) {
     // A track built into the file is timed by the player itself, through cuechange.
     if (fileTrack) return;
-    if (!cues.length) {
+    // While casting, the TV draws them.
+    if (!cues.length || remote) {
       showSubtitleText("");
       return;
     }
@@ -354,6 +380,7 @@ export function mountPlayer(node, route) {
   }
 
   function saveProgress(force = false) {
+    if (remote && !remoteLoaded) return;
     const total = duration();
     const current = position();
     if (total <= 0 || current <= 0) return;
@@ -422,6 +449,7 @@ export function mountPlayer(node, route) {
     }
     syncNativeTrack();
     renderTimeline();
+    refreshTvSubtitles();
   }
 
   // The length check needs the video's duration, which arrives after the source has started.
@@ -466,6 +494,7 @@ export function mountPlayer(node, route) {
       cues = [];
       syncNativeTrack();
       renderTimeline();
+      refreshTvSubtitles();
       return;
     }
     if (option.fileTrack) {
@@ -490,6 +519,7 @@ export function mountPlayer(node, route) {
       delayLabel.textContent = `${subtitleDelayS.toFixed(1)}s`;
       syncNativeTrack();
       renderTimeline();
+      refreshTvSubtitles();
     };
     // Built-in subtitles are timed by the player, so only addon subtitles can be shifted.
     const delayControls = fileTrack
@@ -641,6 +671,182 @@ export function mountPlayer(node, route) {
     }, 1500);
   }
 
+  // Puts the current subtitles on the backend, where the TV can fetch them.
+  async function uploadTvSubtitles() {
+    if (!playbackId || !cues.length) return null;
+    const language = String(selectedSubtitle?.lang || "und").slice(0, 8);
+    const label = selectedSubtitle?.label || "Subtitles";
+    try {
+      const links = await Backend.setSubtitles(playbackId, { vtt: cuesToVtt(cues, subtitleDelayS - timeOffset), language, label });
+      return { ...links, language, label };
+    } catch (error) {
+      toast(`Subtitles couldn't be sent to the TV: ${error?.message || "unknown error"}`, { error: true });
+      return null;
+    }
+  }
+
+  // Hands the current stream to whichever screen is playing.
+  async function play(url, kind, startAt = 0) {
+    currentUrl = url;
+    currentKind = kind;
+    if (remote) {
+      remoteLoaded = false;
+      const subtitles = await uploadTvSubtitles();
+      if (!remote) return;
+      await remote.load({ url, kind, title, startAt, subtitles });
+      remoteLoaded = true;
+      if (!remote) return;
+      tvNote.textContent = `Playing on ${remote.deviceName}`;
+      setBuffering(false);
+      showControls();
+      return;
+    }
+    const subtitles = airPlaying ? await uploadTvSubtitles() : null;
+    await engine.load({ url: subtitles?.playlistUrl || url, kind });
+    if (startAt > 0) video.currentTime = startAt;
+  }
+
+  // A TV only gets new subtitles by loading the stream again, so quick changes are grouped.
+  function refreshTvSubtitles() {
+    if (!remote && !airPlaying) return;
+    clearTimeout(tvSubtitleTimer);
+    tvSubtitleTimer = setTimeout(() => {
+      if (disposed || !currentUrl || (!remote && !airPlaying)) return;
+      const at = Math.max(0, position() - timeOffset);
+      play(currentUrl, currentKind, at)
+        .then(() => !remote && video.play().catch(onPlayRejected))
+        .catch((error) => toast(error?.message || "The TV couldn't reload the video", { error: true }));
+    }, 900);
+  }
+
+  async function releaseCurrentPlayback() {
+    clearTimeout(statusTimer);
+    const previous = playbackId;
+    playbackId = null;
+    if (previous) await Backend.releasePlayback(previous).catch(() => null);
+  }
+
+  // Starts the same title again for a new screen, from where it was.
+  async function moveStream(message, at) {
+    pendingResumeS = at || pendingResumeS;
+    remoteLoaded = false;
+    errorBox.hidden = true;
+    setBuffering(true, message);
+    // The old conversion has to stop first, or a small backend can refuse the new one.
+    await releaseCurrentPlayback();
+    timeOffset = 0;
+    isBackendHls = false;
+    startSource();
+  }
+
+  function onRemoteChange() {
+    if (disposed || !remote) return;
+    playIcon.textContent = remote.paused() ? "play_arrow" : "pause";
+    renderTimeline();
+    saveProgress();
+  }
+
+  async function toggleCast() {
+    if (remote) {
+      stopCasting();
+      return;
+    }
+    if (!Backend.isConnected()) {
+      toast("Casting needs your streaming backend. Connect it in Settings.", { error: true });
+      return;
+    }
+    const resumeAt = position();
+    let handle;
+    try {
+      handle = await startCast({
+        onChange: onRemoteChange,
+        // The TV was disconnected from the Cast menu, so playback comes back here.
+        onEnded: (seconds) => {
+          if (disposed) return;
+          const at = timeOffset + seconds;
+          leaveCast();
+          moveStream("Returning to this screen…", at);
+        },
+        onFinished: () => {
+          if (disposed) return;
+          if (nextEpisode) playNext();
+          else exit();
+        }
+      });
+    } catch (error) {
+      toast(error.message, { error: true });
+      return;
+    }
+    if (!handle) return;
+    if (disposed) {
+      handle.stop();
+      return;
+    }
+    remoteLoaded = false;
+    remote = handle;
+    engine.destroy();
+    tvNote.textContent = "";
+    root.classList.add("is-casting", "show-chrome");
+    // Subtitles built into the file can't follow it to the TV, so a separate track is chosen.
+    if (fileTrack) {
+      releaseFileTrack();
+      selectedSubtitle = null;
+    }
+    subtitleOptions = subtitleOptions.filter((option) => !option.fileTrack);
+    if (!cues.length && getPreferredSubtitleLanguage() !== "off" && !subtitleChosenByHand) {
+      autoSelectSubtitle(subtitleOptions.filter((option) => matchesLanguage(option, getPreferredSubtitleLanguage())));
+    }
+    showSubtitleText("");
+    // A paused TV asks for nothing, and the backend closes streams nobody has touched for a while.
+    remotePing = setInterval(() => {
+      if (playbackId) Backend.getPlayback(playbackId).catch(() => null);
+    }, 60000);
+    moveStream(`Sending to ${handle.deviceName}…`, resumeAt);
+  }
+
+  function leaveCast() {
+    clearInterval(remotePing);
+    remote = null;
+    tvNote.textContent = "";
+    root.classList.remove("is-casting");
+  }
+
+  function stopCasting() {
+    const at = position();
+    remote.stop();
+    leaveCast();
+    moveStream("Returning to this screen…", at);
+  }
+
+  // AirPlay can't see the subtitles this page draws, so the backend lists them in the stream itself.
+  function onAirPlayChange() {
+    const active = Boolean(video.webkitCurrentPlaybackTargetIsWireless);
+    if (active === airPlaying || remote) return;
+    airPlaying = active;
+    if (!cues.length || !Backend.isConnected()) return;
+    // Only a converted stream has a playlist to list them in.
+    if (active && !isBackendHls) {
+      forceRemux = true;
+      moveStream("Preparing subtitles for the TV…", position());
+    } else {
+      refreshTvSubtitles();
+    }
+  }
+
+  function setupTvButtons() {
+    airPlayButton.hidden = true;
+    castButton.hidden = true;
+    if (globalThis.WebKitPlaybackTargetAvailabilityEvent) {
+      video.addEventListener("webkitplaybacktargetavailabilitychanged", (event) => {
+        airPlayButton.hidden = event.availability !== "available";
+      });
+      video.addEventListener("webkitcurrentplaybacktargetiswirelesschanged", onAirPlayChange);
+    }
+    loadCast().then((available) => {
+      castButton.hidden = !available;
+    });
+  }
+
   function openDetails() {
     const rows = [
       ["Delivery", isBackendHls ? "Converted by server (HLS)" : playbackId ? "Through server, not converted" : "Direct from source"],
@@ -702,7 +908,7 @@ export function mountPlayer(node, route) {
   }
 
   async function startBackendPlayback() {
-    const capabilities = detectCapabilities(video);
+    const capabilities = remote ? CAST_CAPABILITIES : detectCapabilities(video);
     const requestedStart = pendingResumeS || 0;
     const body = {
       capabilities,
@@ -742,7 +948,7 @@ export function mountPlayer(node, route) {
     if (playingAudio?.language && !matchesLanguage(playingAudio, "en")) {
       toast(`This source has no English audio. Playing ${languageName(playingAudio.language)}.`);
     }
-    if (ready.mode === "direct" && ready.sourceUrl && !STREAM_VIA_BACKEND) {
+    if (ready.mode === "direct" && ready.sourceUrl && !STREAM_VIA_BACKEND && !remote) {
       // Nothing to convert, so the video doesn't need to pass through the backend.
       const finished = playbackId;
       playbackId = null;
@@ -750,7 +956,9 @@ export function mountPlayer(node, route) {
       await engine.load({ url: ready.sourceUrl, kind: "direct" });
       return;
     }
-    await engine.load({ url: ready.url, kind: ready.mode === "hls" ? "hls" : "direct" });
+    const startAt = remote && ready.mode !== "hls" ? pendingResumeS : 0;
+    if (startAt) pendingResumeS = 0;
+    await play(ready.url, ready.mode === "hls" ? "hls" : "direct", startAt);
   }
 
   async function startSource() {
@@ -775,7 +983,10 @@ export function mountPlayer(node, route) {
       const checkFirst = usesNativeHls(video) && Backend.isConnected() && (sourceKind === "direct" || sourceKind === "unknown");
       // HLS sources stay direct: the backend can't proxy a playlist's segments, and they rarely come from debrid.
       const routed = STREAM_VIA_BACKEND && Backend.isConnected() && /^https?:/i.test(activeStream.url || "") && sourceKind !== "hls";
-      const needsBackend = sourceKind === "torrent" || sourceKind === "server" || triedBackendFallback || checkFirst || routed;
+      // A TV can't send a source's headers and may not be allowed to read it, so casting always goes
+      // through the backend, except for HLS, which the backend can't relay.
+      const forTv = Boolean(remote) && sourceKind !== "hls";
+      const needsBackend = sourceKind === "torrent" || sourceKind === "server" || triedBackendFallback || checkFirst || routed || forTv;
       if (needsBackend) {
         if (!Backend.isConnected()) {
           showError("This source needs your streaming backend. Connect it in Settings, then try again.", { retry: false });
@@ -783,9 +994,11 @@ export function mountPlayer(node, route) {
         }
         await startBackendPlayback();
       } else {
-        await engine.load({ url: activeStream.url, kind: sourceKind === "hls" ? "hls" : "direct" });
+        const startAt = remote ? pendingResumeS : 0;
+        if (startAt) pendingResumeS = 0;
+        await play(activeStream.url, sourceKind === "hls" ? "hls" : "direct", startAt);
       }
-      video.play().catch(onPlayRejected);
+      if (!remote) video.play().catch(onPlayRejected);
     } catch (error) {
       if (error?.name === "AbortError" || disposed) return;
       showError(error?.message || "This source couldn't be started.");
@@ -976,7 +1189,8 @@ export function mountPlayer(node, route) {
 
   const onPageHide = (event) => {
     saveProgress(true);
-    if (!event.persisted && playbackId) Backend.releasePlaybackOnExit(playbackId);
+    // The TV keeps playing after this page closes, so its stream has to stay.
+    if (!event.persisted && playbackId && !remote) Backend.releasePlaybackOnExit(playbackId);
   };
   const onVisibility = () => {
     if (document.visibilityState === "hidden") saveProgress(true);
@@ -988,6 +1202,7 @@ export function mountPlayer(node, route) {
   document.documentElement.classList.add("player-active");
   showControls();
   setupMediaSession();
+  setupTvButtons();
   startSource();
   loadSubtitleOptions();
   const previousTitle = document.title;
@@ -1000,6 +1215,9 @@ export function mountPlayer(node, route) {
     clearTimeout(hideTimer);
     clearTimeout(statusTimer);
     clearTimeout(pictureTimer);
+    clearTimeout(tvSubtitleTimer);
+    clearInterval(remotePing);
+    remote?.stop();
     listeners.forEach(([type, handler]) => video.removeEventListener(type, handler));
     video.textTracks?.removeEventListener?.("addtrack", onTrackAdded);
     releaseFileTrack();

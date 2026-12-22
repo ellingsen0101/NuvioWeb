@@ -624,3 +624,96 @@ test.describe("page scrolling", () => {
     await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(0);
   });
 });
+
+// No TV exists here, so a stand-in for Google's Cast library records what the player asks of it.
+// This checks the app's side only. A real Chromecast can behave differently.
+function fakeCast() {
+  const log = (globalThis.__cast = { loads: [], toggles: 0, stopped: false });
+  let listener = () => {};
+  const remote = { isConnected: true, isMediaLoaded: false, isPaused: false, currentTime: 0, duration: 90 };
+  const session = {
+    getCastDevice: () => ({ friendlyName: "Test TV" }),
+    getMediaSession: () => null,
+    loadMedia: async (request) => {
+      log.loads.push({
+        url: request.media.contentId,
+        type: request.media.contentType,
+        startAt: request.currentTime,
+        tracks: request.media.tracks || []
+      });
+      Object.assign(remote, { isMediaLoaded: true, currentTime: request.currentTime });
+      listener();
+    }
+  };
+  const context = {
+    setOptions() {},
+    requestSession: async () => null,
+    getCurrentSession: () => session,
+    endCurrentSession: () => { log.stopped = true; }
+  };
+  globalThis.cast = {
+    framework: {
+      CastContext: { getInstance: () => context },
+      RemotePlayerEventType: { ANY_CHANGE: "any" },
+      RemotePlayer: function () { return remote; },
+      RemotePlayerController: function () {
+        return {
+          addEventListener: (_, handler) => { listener = handler; },
+          removeEventListener: () => { listener = () => {}; },
+          playOrPause: () => { log.toggles += 1; remote.isPaused = !remote.isPaused; listener(); },
+          seek: () => listener()
+        };
+      }
+    }
+  };
+  globalThis.chrome ||= {};
+  globalThis.chrome.cast = {
+    AutoJoinPolicy: { ORIGIN_SCOPED: "origin" },
+    media: {
+      DEFAULT_MEDIA_RECEIVER_APP_ID: "default",
+      IdleReason: { FINISHED: "FINISHED" },
+      StreamType: { BUFFERED: "BUFFERED" },
+      HlsSegmentFormat: { TS: "ts" },
+      HlsVideoSegmentFormat: { MPEG2_TS: "mpeg2_ts" },
+      TrackType: { TEXT: "TEXT" },
+      TextTrackType: { SUBTITLES: "SUBTITLES" },
+      MediaInfo: function (contentId, contentType) { this.contentId = contentId; this.contentType = contentType; },
+      GenericMediaMetadata: function () {},
+      Track: function (trackId, type) { this.trackId = trackId; this.type = type; },
+      LoadRequest: function (media) { this.media = media; }
+    }
+  };
+}
+
+test.describe("casting to a TV", () => {
+  test.beforeEach(async ({ page, request }) => {
+    await page.addInitScript(fakeCast);
+    await signIn(page, request);
+    await enterProfile(page);
+    await connectBackend(page);
+  });
+
+  test("a converted stream moves to the TV with its subtitles, and the controls here steer it", async ({ page, request }) => {
+    await openStream(page, "e2e-movie-2");
+    await expectPlaying(page, { atLeast: 0.2 });
+    await expect(page.locator(".player-sub-line")).toBeVisible({ timeout: 15000 });
+    await page.getByRole("button", { name: "Cast to TV" }).click({ force: true });
+    await expect(page.locator(".player-tv")).toHaveText("Playing on Test TV", { timeout: 30000 });
+
+    const load = await page.evaluate(() => globalThis.__cast.loads.at(-1));
+    expect(load.type).toBe("application/vnd.apple.mpegurl");
+    expect(load.url).toContain("/v1/media/");
+    expect((await request.get(load.url)).status()).toBe(200);
+    expect(load.tracks).toHaveLength(1);
+    const subtitles = await (await request.get(load.tracks[0].trackContentId)).text();
+    expect(subtitles).toContain("WEBVTT");
+    expect(subtitles).toContain("Nuvio test");
+
+    await page.getByRole("button", { name: "Play or pause" }).click({ force: true });
+    expect(await page.evaluate(() => globalThis.__cast.toggles)).toBe(1);
+
+    await page.locator(".player-top .icon-btn").click({ force: true });
+    await expect(page.locator(".player-video")).toHaveCount(0);
+    expect(await page.evaluate(() => globalThis.__cast.stopped)).toBe(true);
+  });
+});
