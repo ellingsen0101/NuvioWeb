@@ -659,7 +659,8 @@ html.player-active, html.player-active body { background: #000; overflow: hidden
 .player-spacer { flex: 1; }
 .player-buttons [hidden] { display: none; }
 /* While a TV is playing, the controls here are its remote, so they stay up. */
-.is-casting .player-chrome { opacity: 1; pointer-events: auto; }
+.is-casting .player-chrome { opacity: 1; }
+.is-casting .player-chrome > * { pointer-events: auto; }
 .is-casting:not(.is-loading) .player-center { opacity: 1; }
 .is-casting:not(.is-loading) .player-play { pointer-events: auto; }
 .player-tv { position: absolute; left: 16px; right: 16px; top: calc(50% + 56px); text-align: center; color: #ddd; font-size: 14px; pointer-events: none; }
