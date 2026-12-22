@@ -727,14 +727,15 @@ export function mountPlayer(node, route) {
   }
 
   // Starts the same title again for a new screen, from where it was.
-  function moveStream(message, at) {
+  async function moveStream(message, at) {
     pendingResumeS = at || pendingResumeS;
     remoteLoaded = false;
-    releaseCurrentPlayback();
-    timeOffset = 0;
-    isBackendHls = false;
     errorBox.hidden = true;
     setBuffering(true, message);
+    // The old conversion has to stop first, or a small backend can refuse the new one.
+    await releaseCurrentPlayback();
+    timeOffset = 0;
+    isBackendHls = false;
     startSource();
   }
 

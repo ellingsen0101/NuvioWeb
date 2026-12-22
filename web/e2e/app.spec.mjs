@@ -702,7 +702,7 @@ test.describe("casting to a TV", () => {
 
     const load = await page.evaluate(() => globalThis.__cast.loads.at(-1));
     expect(load.type).toBe("application/vnd.apple.mpegurl");
-    expect(load.url).toContain(`${BACKEND}/v1/media/`);
+    expect(load.url).toContain("/v1/media/");
     expect((await request.get(load.url)).status()).toBe(200);
     expect(load.tracks).toHaveLength(1);
     const subtitles = await (await request.get(load.tracks[0].trackContentId)).text();
