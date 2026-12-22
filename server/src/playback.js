@@ -110,6 +110,7 @@ export function createPlaybackManager({ config, engine, tokens, tools, logger = 
     await stopHls(session);
     if (activeFfmpeg >= config.maxFfmpegProcesses) await freeConversionSlot(session);
     if (activeFfmpeg >= config.maxFfmpegProcesses) {
+      logger.info?.(`DEBUG counted=${activeFfmpeg} ${JSON.stringify([...sessions.values()].map((o) => ({ id: o.id.slice(0, 8), run: Boolean(o.hlsJob?.isRunning()), streams: o.activeStreams.size, quiet: Math.round((Date.now() - o.lastActivityAt) / 1000), gen: o.hlsGeneration })))}`);
       throw new ApiError(429, "TOO_MANY_CONVERSIONS", "The backend is already converting as many videos as it allows.");
     }
     session.hlsGeneration += 1;
