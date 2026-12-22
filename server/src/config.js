@@ -43,7 +43,7 @@ export function loadConfig(env = process.env) {
     accessKeys,
     tokenSecret,
     allowedOrigins,
-    sessionTtlMs: integer(env, "SESSION_TTL_HOURS", 24 * 30) * 3600 * 1000,
+    sessionTtlMs: integer(env, "SESSION_TTL_HOURS", 24 * 365) * 3600 * 1000,
     mediaTokenTtlMs: integer(env, "MEDIA_TOKEN_TTL_HOURS", 12) * 3600 * 1000,
 
     enableTorrents: flag(env, "ENABLE_TORRENTS", true),
